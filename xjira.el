@@ -108,6 +108,9 @@
 (defvar xjira--org-capture-latest-issue-result nil
   "Stores the latest result of an org capture process.")
 
+(defvar xjira--account-ids (make-hash-table :test #'equal)
+  "Cache of Jira account IDs, keyed by a hash of host and credentials.")
+
 (defvar xjira-host nil
   "The protocol and host of your Jira instance, without a final slash, e.g. `http://my-jira'.")
 
@@ -268,8 +271,24 @@ Relies on `xjira-host' being defined."
             (jira-issue (xjira--get-issue issue-number host auth)))
        (insert (xjira-make-org-link issue-number (alist-get 'title jira-issue)))))))
 
+(defun xjira--get-my-account-id (host auth)
+  "Return the account ID of the user authenticated with AUTH on HOST.
+Results are cached in `xjira--account-ids'."
+  (let ((key (secure-hash 'sha256 (concat host "\0" auth))))
+    (or (gethash key xjira--account-ids)
+        (puthash key
+                 (alist-get 'accountId (xjira--get-url "myself" host auth))
+                 xjira--account-ids))))
+
+(defun xjira--assign-issue-to-me (issue host auth)
+  "Assign ISSUE to the user authenticated with AUTH on HOST."
+  (xjira--send-url "PUT" (concat "issue/" issue "/assignee")
+                   `((accountId . ,(xjira--get-my-account-id host auth)))
+                   host auth))
+
 (defun xjira--transition-issue (issue host auth)
-  "Prompt transition of ISSUE to a new status using HOST & AUTH."
+  "Prompt transition of ISSUE to a new status using HOST & AUTH.
+Afterwards, assign ISSUE to the authenticated user."
   (let* ((transitions-url (concat "issue/" issue "/transitions"))
          (completions
           (let-alist (xjira--get-url transitions-url host auth)
@@ -277,7 +296,9 @@ Relies on `xjira-host' being defined."
          (transition
           (assoc (completing-read "Choose a status: " completions nil 't) completions))
          (post-document `((transition (id . ,(cadr transition))))))
-    (and (xjira--post-url transitions-url post-document host auth)
+    ;; Assign after transitioning.
+    (and (xjira--send-url "POST" transitions-url post-document host auth)
+         (xjira--assign-issue-to-me issue host auth)
          (car transition))))
 
 (defun xjira--transition-issue-at-point ()
@@ -309,14 +330,14 @@ Relies on `xjira-host' being defined."
         ((derived-mode-p 'org-mode) (xjira--transition-issue-at-point))
         (t (user-error "Not in an Org or Org agenda buffer"))))
 
-(defun xjira--post-url (path body host auth)
-  "Post BODY to PATH using AUTH on HOST."
+(defun xjira--send-url (method path body host auth)
+  "Send BODY to PATH with HTTP METHOD using AUTH on HOST."
   (defvar url-request-extra-headers) ; dynamic binding
   (defvar url-request-method)
   (defvar url-request-data)
   (let* ((jira-url (concat host "/rest/api/3/" path))
          (jira-auth (concat "Basic " auth))
-         (url-request-method "POST")
+         (url-request-method method)
          (url-request-data (json-encode body))
          (url-request-extra-headers `(("Content-Type" . "application/json")
                                       ("Authorization" . ,jira-auth))))
